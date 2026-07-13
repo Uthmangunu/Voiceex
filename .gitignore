@@ -1,0 +1,15 @@
+# Swift build products and local caches
+.build/
+.cache/
+
+# Locally assembled application and delivery artifacts
+Musa.app/
+outputs/
+
+# Local working files and Finder metadata
+work/
+.DS_Store
+
+# User data and downloaded models are intentionally never stored in this repo
+Library/
+*.wav

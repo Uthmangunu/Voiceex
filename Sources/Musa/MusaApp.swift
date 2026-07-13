@@ -1,0 +1,534 @@
+import SwiftUI
+import AppKit
+import AVFoundation
+import ApplicationServices
+import ServiceManagement
+
+private func musaFnTapCallback(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent, refcon: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
+    guard type == .flagsChanged, let refcon else { return Unmanaged.passUnretained(event) }
+    let engine = Unmanaged<VoiceEngine>.fromOpaque(refcon).takeUnretainedValue()
+    let down = event.flags.contains(.maskSecondaryFn)
+    Task { @MainActor in engine.handleFn(down) }
+    return Unmanaged.passUnretained(event)
+}
+
+@MainActor final class LaunchAtLogin: ObservableObject {
+    @Published var enabled = SMAppService.mainApp.status == .enabled
+    func set(_ value: Bool) {
+        do {
+            if value { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            enabled = SMAppService.mainApp.status == .enabled
+        } catch { enabled = SMAppService.mainApp.status == .enabled }
+    }
+}
+
+@MainActor final class FloatingOrbState: ObservableObject {
+    @Published var level: CGFloat = 0.08
+    @Published var phase = "listening"
+}
+
+struct FloatingListeningOrb: View {
+    @ObservedObject var state: FloatingOrbState
+    @State private var spinning = false
+    var body: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                Circle().fill(RadialGradient(colors: state.phase == "done" ? [.white, .green, .teal] : [.white, .purple, .indigo], center: .topLeading, startRadius: 1, endRadius: 22)).shadow(color: (state.phase == "done" ? Color.green : .purple).opacity(0.75), radius: 8)
+                Circle().trim(from: 0.08, to: state.phase == "listening" ? 0.68 : 0.42).stroke(.white.opacity(0.75), style: StrokeStyle(lineWidth: 1.8, lineCap: .round)).padding(6).rotationEffect(.degrees(spinning ? 360 : 0))
+                if state.phase == "done" { Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(.white) }
+            }.frame(width: 34 + state.level * 5, height: 34 + state.level * 5).frame(width: 42, height: 42)
+            VStack(alignment: .leading, spacing: 2) { Text(title).font(.system(size: 13, weight: .semibold)); Text(subtitle).font(.system(size: 9)).foregroundStyle(.secondary) }
+            HStack(alignment: .center, spacing: 2) {
+                ForEach(0..<3) { i in Capsule().fill(state.phase == "done" ? .green : .purple).frame(width: 3, height: state.phase == "listening" ? 7 + state.level * CGFloat(10 + i * 6) : CGFloat(8 + i * 4)) }
+            }.frame(width: 17)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(.ultraThinMaterial, in: Capsule()).overlay(Capsule().stroke(.white.opacity(0.14)))
+        .frame(width: 190, height: 62)
+        .animation(.easeOut(duration: 0.09), value: state.level)
+        .onAppear { withAnimation(.linear(duration: 2.4).repeatForever(autoreverses: false)) { spinning = true } }
+    }
+    private var title: String { ["listening":"Listening", "transcribing":"Transcribing", "refining":"Refining", "inserting":"Inserting", "done":"Done"][state.phase] ?? "Working" }
+    private var subtitle: String { ["listening":"Release Fn to finish", "transcribing":"Recognizing your words", "refining":"Minor local cleanup", "inserting":"Typing at your cursor", "done":"Inserted and saved"][state.phase] ?? "Please wait" }
+}
+
+@MainActor final class FloatingOrbController {
+    private let state = FloatingOrbState()
+    private var panel: NSPanel?
+    func show(phase: String = "listening") {
+        state.phase = phase
+        if panel == nil {
+            let size = NSSize(width: 190, height: 62)
+            let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size), styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
+            panel.level = .floating
+            panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = false
+            panel.ignoresMouseEvents = true; panel.hidesOnDeactivate = false
+            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+            panel.contentView = NSHostingView(rootView: FloatingListeningOrb(state: state))
+            self.panel = panel
+        }
+        guard let panel, let screen = NSScreen.main else { return }
+        let frame = screen.visibleFrame
+        panel.setFrameOrigin(NSPoint(x: frame.midX - panel.frame.width / 2, y: frame.minY + 22))
+        panel.orderFrontRegardless()
+    }
+    func update(_ level: CGFloat) { state.level = level }
+    func setPhase(_ phase: String) { state.phase = phase; show(phase: phase) }
+    func complete() {
+        state.phase = "done"
+        NSSound(named: NSSound.Name("Glass"))?.play()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { [weak self] in self?.hide() }
+    }
+    func hide() { panel?.orderOut(nil); state.level = 0.08 }
+}
+
+struct MusaItem: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var title: String
+    var body: String
+    var kind: String
+    var createdAt = Date()
+}
+
+@MainActor final class MusaStore: ObservableObject {
+    @Published var items: [MusaItem] = [] { didSet { save() } }
+    @Published var learnedCorrections: [String: String] = [:] { didSet { saveCorrections() } }
+    @Published var selectedID: UUID?
+    @Published var section = "Transcripts"
+    private var url: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Musa")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("library.json")
+    }
+    private var correctionsURL: URL { url.deletingLastPathComponent().appendingPathComponent("learned-corrections.json") }
+    init() {
+        if let data = try? Data(contentsOf: url), let value = try? JSONDecoder().decode([MusaItem].self, from: data) { items = value }
+        if let data = try? Data(contentsOf: correctionsURL), let value = try? JSONDecoder().decode([String: String].self, from: data) {
+            learnedCorrections = value.filter { isSafeCorrection($0.key, $0.value) }
+        }
+    }
+    func save() { if let data = try? JSONEncoder().encode(items) { try? data.write(to: url, options: .atomic) } }
+    func saveCorrections() { if let data = try? JSONEncoder().encode(learnedCorrections) { try? data.write(to: correctionsURL, options: .atomic) } }
+    func learn(from old: String, to new: String) {
+        let source = old.trimmingCharacters(in: .whitespacesAndNewlines), replacement = new.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isSafeCorrection(source, replacement) else { return }
+        learnedCorrections[source] = replacement
+    }
+    private func isSafeCorrection(_ source: String, _ replacement: String) -> Bool {
+        let clean = source.unicodeScalars.allSatisfy { $0.value >= 32 && $0.value != 127 } && replacement.unicodeScalars.allSatisfy { $0.value >= 32 && $0.value != 127 }
+        return clean && !source.isEmpty && !replacement.isEmpty && source != replacement && source.count <= 48 && replacement.count <= 48 && source.split(whereSeparator: { $0.isWhitespace }).count <= 5 && replacement.split(whereSeparator: { $0.isWhitespace }).count <= 5
+    }
+    func add(kind: String, body: String = "") {
+        let label = kind == "Transcript" ? "Voice note" : "New \(kind.lowercased())"
+        let item = MusaItem(title: label, body: body, kind: kind)
+        items.insert(item, at: 0); selectedID = item.id
+    }
+    func kind(for section: String) -> String { section == "Vocabulary" ? "Vocabulary" : String(section.dropLast()) }
+    var filtered: [MusaItem] {
+        let singular = kind(for: section)
+        return items.filter { $0.kind == singular }
+    }
+    var transcriptionPrompt: String {
+        let relevant = items.filter { $0.kind == "Vocabulary" || $0.kind == "Context" }.flatMap { [$0.title, $0.body] }.filter { !$0.isEmpty }
+        let learned = learnedCorrections.map { "\($0.key) should be \($0.value)" }
+        let joined = "Personal vocabulary, names, slang, context, and learned spellings: " + (relevant + learned).joined(separator: "; ")
+        return String(joined.prefix(900))
+    }
+}
+
+@MainActor final class VoiceEngine: NSObject, ObservableObject, AVAudioRecorderDelegate {
+    @Published var state = "Hold Fn to speak"
+    @Published var listening = false
+    @Published var level: CGFloat = 0
+    @Published var error: String?
+    private var recorder: AVAudioRecorder?
+    private var meter: Timer?
+    private var localMonitor: Any?, globalMonitor: Any?
+    private var eventTap: CFMachPort?, tapSource: CFRunLoopSource?
+    private weak var store: MusaStore?
+    private var targetWasExternal = false
+    private var targetPID: pid_t = 0
+    private var targetElement: AXUIElement?
+    private var nearbyContext = ""
+    private var targetTextBefore = ""
+    private var targetSelection = CFRange(location: 0, length: 0)
+    private var fnHeld = false
+    private var lockedListening = false
+    private var pendingFinish: DispatchWorkItem?
+    private let floatingOrb = FloatingOrbController()
+    private var recordingStartedAt = Date()
+    private var peakPower: Float = -160
+    private var generationID = UUID()
+    private var processing = false
+
+    func start(store: MusaStore) {
+        self.store = store
+        let prompt = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(prompt)
+        let mask = CGEventMask(1) << CGEventType.flagsChanged.rawValue
+        let pointer = Unmanaged.passUnretained(self).toOpaque()
+        if let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly, eventsOfInterest: mask, callback: musaFnTapCallback, userInfo: pointer) {
+            eventTap = tap
+            let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+            tapSource = source; CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes); CGEvent.tapEnable(tap: tap, enable: true)
+        }
+        let handler: (NSEvent) -> Void = { [weak self] event in
+            Task { @MainActor in self?.flagsChanged(event.modifierFlags.contains(.function)) }
+        }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in handler(event); return event }
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: handler)
+    }
+    private func flagsChanged(_ down: Bool) { handleFn(down) }
+    func handleFn(_ down: Bool) {
+        guard down != fnHeld else { return }
+        fnHeld = down
+        if down {
+            if lockedListening {
+                lockedListening = false; pendingFinish?.cancel(); pendingFinish = nil; finish(); return
+            }
+            if pendingFinish != nil {
+                pendingFinish?.cancel(); pendingFinish = nil; lockedListening = true
+                state = "Hands-free listening — tap Fn to finish"; return
+            }
+            captureTarget(); begin()
+        } else if !lockedListening {
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor in self?.pendingFinish = nil; self?.finish() }
+            }
+            pendingFinish = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.46, execute: work)
+        }
+    }
+    private func captureTarget() {
+        targetPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        targetWasExternal = targetPID != 0 && targetPID != getpid()
+        targetElement = nil; nearbyContext = ""; targetTextBefore = ""; targetSelection = CFRange(location: 0, length: 0)
+        guard targetWasExternal else { return }
+        let app = AXUIElementCreateApplication(targetPID)
+        var value: CFTypeRef?
+        if AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &value) == .success,
+           let value, CFGetTypeID(value) == AXUIElementGetTypeID() {
+            let element = unsafeDowncast(value, to: AXUIElement.self); targetElement = element
+            var textValue: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &textValue) == .success, let text = textValue as? String {
+                targetTextBefore = text
+            }
+            var rangeValue: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeValue) == .success,
+               let rangeValue, CFGetTypeID(rangeValue) == AXValueGetTypeID() {
+                AXValueGetValue(unsafeDowncast(rangeValue, to: AXValue.self), .cfRange, &targetSelection)
+            }
+            let ns = targetTextBefore as NSString
+            let center = min(max(0, targetSelection.location), ns.length)
+            let start = max(0, center - 500), end = min(ns.length, center + 500)
+            let excerpt = ns.substring(with: NSRange(location: start, length: end - start))
+            let appName = NSWorkspace.shared.frontmostApplication?.localizedName ?? "Unknown app"
+            nearbyContext = "Active app: \(appName). Text near cursor: \(excerpt)"
+        }
+    }
+    func toggle() { listening ? finish() : begin() }
+    func begin() {
+        guard !listening, !processing else { state = "Please wait for the current dictation to finish"; return }
+        AVCaptureDevice.requestAccess(for: .audio) { [weak self] allowed in
+            Task { @MainActor in
+                guard let self else { return }
+                if allowed && self.fnHeld { self.record() } else if !allowed { self.deny() }
+            }
+        }
+    }
+    private func deny() { error = "Microphone access is required. Enable Musa in System Settings → Privacy & Security → Microphone." }
+    private func record() {
+        recordingStartedAt = Date(); peakPower = -160
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("Musa", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("capture.wav")
+        let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false]
+        do {
+            recorder = try AVAudioRecorder(url: url, settings: settings); recorder?.isMeteringEnabled = true; recorder?.record()
+            listening = true; state = "Listening… release Fn to transcribe"
+            floatingOrb.show(phase: "listening")
+            meter = Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.updateMeter() }
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+    private func updateMeter() { recorder?.updateMeters(); let db = recorder?.averagePower(forChannel: 0) ?? -60; peakPower = max(peakPower, db); level = max(0.08, min(1, CGFloat(pow(10, db / 30)))); floatingOrb.update(level) }
+    func finish() {
+        guard listening else { return }
+        recorder?.stop(); meter?.invalidate(); meter = nil; listening = false; level = 0; floatingOrb.setPhase("transcribing")
+        let duration = Date().timeIntervalSince(recordingStartedAt)
+        guard duration >= 0.35, peakPower > -46 else { floatingOrb.hide(); state = "No speech detected — hold Fn and try again"; return }
+        state = "Transcribing locally…"
+        processing = true; generationID = UUID(); let id = generationID
+        guard let audio = recorder?.url else { return }
+        let prompt = store?.transcriptionPrompt ?? ""
+        let context = nearbyContext
+        Task.detached { [weak self] in await self?.transcribe(audio, prompt: prompt, nearby: context, id: id) }
+    }
+    private nonisolated func transcribe(_ audio: URL, prompt: String, nearby: String, id: UUID) async {
+        let model = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Musa/models/ggml-small.en.bin")
+        guard FileManager.default.fileExists(atPath: model.path) else { await fail("Model missing. Quit Musa and run ./run-musa.command again."); return }
+        let task = Process(); let pipe = Pipe(); task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/whisper-cli")
+        task.arguments = ["-m", model.path, "-f", audio.path, "--no-timestamps", "--no-prints", "-l", "en", "-t", "4"] + (prompt.isEmpty ? [] : ["--prompt", prompt])
+        task.standardOutput = pipe; task.standardError = Pipe()
+        do {
+            try task.run(); task.waitUntilExit()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let corrected = applyVoiceCorrections(text)
+            if corrected.split(whereSeparator: { $0.isWhitespace }).count >= 7 { await MainActor.run { if self.generationID == id { self.floatingOrb.setPhase("refining") } } }
+            let candidate = corrected.isEmpty ? "" : await smartRewrite(corrected, personal: prompt, nearby: nearby)
+            let refined = preservesSpeakerWords(original: corrected, edited: candidate) ? candidate : corrected
+            await MainActor.run {
+                guard self.generationID == id else { return }
+                self.processing = false
+                if text.isEmpty { self.floatingOrb.hide(); self.error = "I couldn't hear speech clearly. Try again closer to the microphone." }
+                else {
+                    let polished = self.polish(refined.isEmpty ? corrected : refined)
+                    self.store?.add(kind: "Transcript", body: polished)
+                    if self.targetWasExternal { self.floatingOrb.setPhase("inserting"); self.insertAtCursor(polished) } else { self.floatingOrb.complete() }
+                    self.state = self.targetWasExternal ? "Inserted and saved — hold Fn to speak again" : "Saved — hold Fn to speak again"
+                }
+            }
+        } catch { await MainActor.run { self.processing = false; self.floatingOrb.hide() }; await fail(error.localizedDescription) }
+    }
+    private nonisolated func applyVoiceCorrections(_ raw: String) -> String {
+        var text = raw
+        for marker in ["scratch that", "no, I mean", "no I mean"] {
+            while let range = text.range(of: marker, options: [.caseInsensitive, .backwards]) {
+                let before = String(text[..<range.lowerBound]), after = String(text[range.upperBound...])
+                let boundary = before.lastIndex(where: { ".!?\n".contains($0) })
+                let kept = boundary.map { String(before[...$0]) + " " } ?? ""
+                text = kept + after.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    private nonisolated func preservesSpeakerWords(original: String, edited: String) -> Bool {
+        guard !edited.isEmpty else { return false }
+        let words: (String) -> [String] = { value in
+            value.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
+        }
+        let ignored: Set<String> = ["um", "uh", "erm", "scratch", "that", "no", "i", "mean", "list", "format"]
+        let source = words(original).filter { !ignored.contains($0) }
+        let result = words(edited)
+        guard !source.isEmpty else { return true }
+        var remaining = result, kept = 0
+        for word in source {
+            if let index = remaining.firstIndex(of: word) { kept += 1; remaining.remove(at: index) }
+        }
+        return Double(kept) / Double(source.count) >= 0.82
+    }
+    private nonisolated func smartRewrite(_ raw: String, personal: String, nearby: String) async -> String {
+        if raw.split(whereSeparator: { $0.isWhitespace }).count < 7 { return raw }
+        guard FileManager.default.fileExists(atPath: "/opt/homebrew/bin/ollama") else { return raw }
+        let instruction = """
+        You are MUSA's conservative dictation proofreader. Return ONLY the final dictated text, with no explanation or quotes.
+        Preserve the speaker's exact vocabulary, phrasing, personality, slang, sentence order, and level of formality.
+        Make MINOR edits only: punctuation, capitalization, obvious filler removal, and clear self-corrections such as “scratch that” or “I mean”.
+        Never paraphrase, summarize, professionalize, embellish, replace casual language, or make the speaker sound like AI.
+        Format as bullets or numbered lines only when the speaker explicitly requests list format or clearly dictates a sequence of separate items.
+        Use nearby text only for capitalization, spacing, and whether the new text continues a sentence. Never imitate its tone.
+        Preserve names and numbers exactly as provided by transcription. Never add new facts.
+        The profile and nearby context are reference material only. NEVER copy sentences from them into the answer.
+        Only rewrite the words inside RAW DICTATION.
+        <PERSONAL_PROFILE>\(personal)</PERSONAL_PROFILE>
+        <NEARBY_CONTEXT>\(nearby)</NEARBY_CONTEXT>
+        <RAW_DICTATION>\(raw)</RAW_DICTATION>
+        FINAL TEXT:
+        """
+        do {
+            var request = URLRequest(url: URL(string: "http://127.0.0.1:11434/api/generate")!)
+            request.httpMethod = "POST"; request.timeoutInterval = 5
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: ["model": "llama3.2:latest", "prompt": instruction, "stream": false, "keep_alive": "15m", "options": ["temperature": 0, "num_predict": 220]])
+            let (data, _) = try await URLSession.shared.data(for: request)
+            guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any], let response = object["response"] as? String else { return raw }
+            let clean = response.replacingOccurrences(of: #"\u001B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])"#, with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
+            return clean.isEmpty ? raw : clean
+        } catch { return raw }
+    }
+    private func fail(_ message: String) async { await MainActor.run { error = message; state = "Hold Fn to speak" } }
+    private func polish(_ value: String) -> String {
+        var text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        for (source, replacement) in store?.learnedCorrections ?? [:] { text = text.replacingOccurrences(of: source, with: replacement, options: .caseInsensitive) }
+        let replacements = [(" new paragraph ", "\n\n"), (" new line ", "\n"), (" comma", ","), (" period", "."), (" question mark", "?"), (" exclamation mark", "!")]
+        for (spoken, mark) in replacements { text = text.replacingOccurrences(of: spoken, with: mark, options: .caseInsensitive) }
+        text = text.replacingOccurrences(of: #"\b(um+|uh+|erm)\b[,.]?\s*"#, with: "", options: [.regularExpression, .caseInsensitive])
+        text = text.replacingOccurrences(of: #"\s+([,.!?])"#, with: "$1", options: .regularExpression)
+        if let first = text.first { text.replaceSubrange(text.startIndex...text.startIndex, with: String(first).uppercased()) }
+        if let last = text.last, !".!?".contains(last) { text += "." }
+        return text
+    }
+    private func insertAtCursor(_ text: String) {
+        guard AXIsProcessTrusted() else {
+            error = "Enable MUSA in System Settings → Privacy & Security → Accessibility, then reopen it to type into other apps."
+            return
+        }
+        if let app = NSRunningApplication(processIdentifier: targetPID) {
+            app.activate()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [weak self] in self?.typeText(text) }
+    }
+    private func typeText(_ text: String) {
+        let units = Array(text.utf16)
+        let source = CGEventSource(stateID: .combinedSessionState)
+        for start in stride(from: 0, to: units.count, by: 24) {
+            let end = min(start + 24, units.count)
+            let chunk = Array(units[start..<end])
+            guard let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else { continue }
+            chunk.withUnsafeBufferPointer { buffer in
+                down.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: buffer.baseAddress!)
+                up.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: buffer.baseAddress!)
+            }
+            down.post(tap: .cghidEventTap); up.post(tap: .cghidEventTap)
+        }
+        floatingOrb.complete()
+        scheduleCorrectionLearning(inserted: text)
+    }
+    private func scheduleCorrectionLearning(inserted: String) {
+        guard let element = targetElement, !targetTextBefore.isEmpty else { return }
+        let before = targetTextBefore as NSString
+        let location = min(max(0, targetSelection.location), before.length)
+        let length = min(max(0, targetSelection.length), before.length - location)
+        let expected = before.replacingCharacters(in: NSRange(location: location, length: length), with: inserted)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+            guard let self else { return }
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &value) == .success, let actual = value as? String, actual != expected else { return }
+            let expectedChars = Array(expected), actualChars = Array(actual)
+            var prefix = 0
+            while prefix < min(expectedChars.count, actualChars.count), expectedChars[prefix] == actualChars[prefix] { prefix += 1 }
+            var suffix = 0
+            while suffix < min(expectedChars.count - prefix, actualChars.count - prefix), expectedChars[expectedChars.count - 1 - suffix] == actualChars[actualChars.count - 1 - suffix] { suffix += 1 }
+            let oldEnd = expectedChars.count - suffix, newEnd = actualChars.count - suffix
+            guard oldEnd > prefix, newEnd > prefix else { return }
+            self.store?.learn(from: String(expectedChars[prefix..<oldEnd]), to: String(actualChars[prefix..<newEnd]))
+        }
+    }
+}
+
+struct Orb: View {
+    let active: Bool; let level: CGFloat
+    @State private var spin = false
+    var body: some View {
+        ZStack {
+            Circle().fill(RadialGradient(colors: active ? [.white, Color(red: 0.55, green: 0.35, blue: 1), .blue.opacity(0.2)] : [.white, .purple.opacity(0.65), .indigo.opacity(0.2)], center: .topLeading, startRadius: 3, endRadius: 70))
+                .shadow(color: .purple.opacity(active ? 0.7 : 0.3), radius: active ? 28 + level * 18 : 14)
+            ForEach(0..<3) { i in
+                Circle().trim(from: CGFloat(i) * 0.13, to: 0.4 + CGFloat(i) * 0.17).stroke(.white.opacity(0.45), style: StrokeStyle(lineWidth: 2, lineCap: .round)).padding(CGFloat(9 + i * 8)).rotationEffect(.degrees(spin ? Double(360 + i * 90) : Double(i * 90)))
+            }
+        }.frame(width: 118 + (active ? level * 18 : 0), height: 118 + (active ? level * 18 : 0))
+        .animation(.easeOut(duration: 0.08), value: level).onAppear { withAnimation(.linear(duration: 3).repeatForever(autoreverses: false)) { spin = true } }
+    }
+}
+
+struct ContentView: View {
+    @StateObject private var store = MusaStore(); @StateObject private var voice = VoiceEngine()
+    @StateObject private var launchAtLogin = LaunchAtLogin()
+    var selectedIndex: Int? { store.items.firstIndex { $0.id == store.selectedID } }
+    private let sections = ["Transcripts", "Vocabulary", "Contexts", "Notes", "Prompts"]
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [Color(red: 0.04, green: 0.035, blue: 0.08), Color(red: 0.015, green: 0.015, blue: 0.03)], startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea()
+            Circle().fill(.purple.opacity(0.12)).frame(width: 620).blur(radius: 110).offset(x: 310, y: -320)
+            NavigationSplitView {
+                sidebar
+            } content: {
+                library
+            } detail: {
+                detail
+            }
+        }
+        .onAppear { voice.start(store: store) }
+        .alert("MUSA", isPresented: Binding(get: { voice.error != nil }, set: { if !$0 { voice.error = nil } })) { Button("OK") {} } message: { Text(voice.error ?? "") }
+    }
+    private var sidebar: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .center, spacing: 10) {
+                Image("MusaLogo").resizable().frame(width: 36, height: 36).clipShape(RoundedRectangle(cornerRadius: 11))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("MUSA").font(.system(size: 20, weight: .bold, design: .rounded)).lineLimit(1)
+                    Text("YOUR VOICE, YOUR SPACE").font(.system(size: 7, weight: .semibold)).tracking(0.8).foregroundStyle(.purple.opacity(0.92)).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }.padding(10).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 15)).overlay(RoundedRectangle(cornerRadius: 15).stroke(.white.opacity(0.09))).padding(.bottom, 18)
+            Text("LIBRARY").font(.system(size: 9, weight: .bold)).tracking(1.3).foregroundStyle(.tertiary).padding(.horizontal, 10)
+            ForEach(sections, id: \.self) { section in
+                Button { store.section = section; store.selectedID = nil } label: {
+                    HStack(spacing: 10) { Image(systemName: icon(section)).frame(width: 18); Text(section); Spacer(); if section == "Transcripts" { Text("\(store.filtered.count)").font(.caption2).foregroundStyle(.tertiary) } }
+                        .font(.system(size: 13, weight: store.section == section ? .semibold : .regular)).padding(.horizontal, 10).padding(.vertical, 9)
+                        .background(store.section == section ? Color.white.opacity(0.11) : .clear, in: RoundedRectangle(cornerRadius: 11))
+                }.buttonStyle(.plain)
+            }
+            Spacer()
+            VStack(alignment: .leading, spacing: 10) {
+                HStack { Image(systemName: "lock.fill").foregroundStyle(.purple); Text("Private by design").font(.caption.weight(.medium)) }
+                Text("Whisper + Llama run locally on this Mac.").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }.padding(12).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(0.08)))
+            Toggle("Launch at login", isOn: Binding(get: { launchAtLogin.enabled }, set: { launchAtLogin.set($0) })).toggleStyle(.switch).font(.caption).padding(.top, 8)
+        }.padding(16).navigationSplitViewColumnWidth(min: 205, ideal: 235)
+    }
+    private var library: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) { Text(store.section).font(.system(size: 26, weight: .bold, design: .rounded)); Text(sectionSubtitle).font(.caption).foregroundStyle(.secondary) }
+                Spacer()
+                Button { store.add(kind: store.kind(for: store.section)) } label: { Label("New", systemImage: "plus").font(.system(size: 13, weight: .semibold)).padding(.horizontal, 13).padding(.vertical, 9).background(.purple.gradient, in: Capsule()) }.buttonStyle(.plain)
+            }
+            if store.filtered.isEmpty {
+                VStack(spacing: 12) { Image(systemName: icon(store.section)).font(.system(size: 30)).foregroundStyle(.purple); Text("Nothing here yet").font(.headline); Text(emptyHint).multilineTextAlignment(.center).font(.caption).foregroundStyle(.secondary) }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                List(store.filtered, selection: $store.selectedID) { item in
+                    HStack(alignment: .top, spacing: 11) {
+                        Image(systemName: icon(store.section)).font(.caption).foregroundStyle(.purple).frame(width: 24, height: 24).background(.purple.opacity(0.14), in: RoundedRectangle(cornerRadius: 7))
+                        VStack(alignment: .leading, spacing: 4) { Text(item.title).font(.system(size: 14, weight: .semibold)); Text(item.body.isEmpty ? "No content yet" : item.body).lineLimit(2).font(.caption).foregroundStyle(.secondary); Text(item.createdAt.formatted(date: .abbreviated, time: .shortened)).font(.system(size: 10)).foregroundStyle(.tertiary) }
+                    }.padding(.vertical, 6).tag(item.id)
+                }.scrollContentBackground(.hidden).background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 18)).overlay(RoundedRectangle(cornerRadius: 18).stroke(.white.opacity(0.075)))
+            }
+        }.padding(22).frame(minWidth: 310)
+    }
+    @ViewBuilder private var detail: some View {
+        if let i = selectedIndex {
+            VStack(alignment: .leading, spacing: 17) {
+                HStack {
+                    Text(store.items[i].kind.uppercased()).font(.system(size: 9, weight: .bold)).tracking(1.1).foregroundStyle(.purple)
+                    Spacer()
+                    Button { copy(store.items[i].body) } label: { Label("Copy", systemImage: "doc.on.doc").font(.caption.weight(.semibold)).padding(.horizontal, 10).padding(.vertical, 6).background(.white.opacity(0.08), in: Capsule()) }.buttonStyle(.plain).disabled(store.items[i].body.isEmpty)
+                    Text(store.items[i].createdAt.formatted(date: .abbreviated, time: .shortened)).font(.caption2).foregroundStyle(.tertiary)
+                }
+                TextField("Untitled", text: $store.items[i].title).font(.system(size: 28, weight: .bold, design: .rounded)).textFieldStyle(.plain)
+                Divider().overlay(.white.opacity(0.12))
+                TextEditor(text: $store.items[i].body).font(.system(size: 16)).scrollContentBackground(.hidden).padding(4)
+            }.padding(30).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24)).padding(18)
+        } else {
+            dashboard
+        }
+    }
+    private var dashboard: some View {
+        VStack {
+            Spacer(minLength: 26)
+            VStack(spacing: 0) {
+                HStack { Label("VOICE SPACE", systemImage: "waveform").font(.system(size: 10, weight: .bold)).tracking(1.1).foregroundStyle(.purple); Spacer(); Text("LOCAL • PRIVATE").font(.system(size: 9, weight: .bold)).tracking(0.8).foregroundStyle(.tertiary) }
+                Image("MusaLogo").resizable().frame(width: 64, height: 64).clipShape(RoundedRectangle(cornerRadius: 20)).shadow(color: .purple.opacity(0.6), radius: 28).padding(.top, 30)
+                Text("Speak naturally.").font(.system(size: 35, weight: .bold, design: .rounded)).padding(.top, 18)
+                Text("MUSA keeps the words yours.").foregroundStyle(.secondary).padding(.top, 5)
+                Button { voice.toggle() } label: { Orb(active: voice.listening, level: voice.level).scaleEffect(1.13).padding(.vertical, 24) }.buttonStyle(.plain).padding(.top, 12)
+                Text(voice.state).font(.system(size: 15, weight: .semibold)).padding(.top, 5)
+                Text("Hold Fn to dictate  •  Double-tap Fn for hands-free").font(.caption).foregroundStyle(.tertiary).padding(.top, 6)
+                HStack(spacing: 8) { capability("waveform", "Local Whisper"); capability("wand.and.stars", "Light edit"); capability("lock.fill", "Private") }.padding(.top, 27)
+            }.padding(26).frame(maxWidth: 530).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28)).overlay(RoundedRectangle(cornerRadius: 28).stroke(LinearGradient(colors: [.white.opacity(0.18), .purple.opacity(0.16), .clear], startPoint: .topLeading, endPoint: .bottomTrailing)))
+            Spacer(minLength: 26)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity).padding(30)
+    }
+    private func capability(_ icon: String, _ name: String) -> some View { Label(name, systemImage: icon).font(.caption.weight(.medium)).foregroundStyle(.secondary).padding(.horizontal, 11).padding(.vertical, 7).background(.white.opacity(0.06), in: Capsule()) }
+    private func copy(_ text: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string); NSSound(named: NSSound.Name("Tink"))?.play() }
+    private var sectionSubtitle: String { ["Transcripts":"Every thought, saved locally.", "Vocabulary":"Names, slang, and spellings MUSA should keep.", "Contexts":"Background that improves understanding.", "Notes":"Your private scratch space.", "Prompts":"Reusable instructions for your voice."][store.section] ?? "" }
+    private var emptyHint: String { store.section == "Vocabulary" ? "Add names, companies, slang, or pronunciations to improve recognition." : "Create your first item to get started." }
+    func icon(_ s: String) -> String { ["Transcripts":"waveform", "Vocabulary":"character.book.closed", "Notes":"note.text", "Prompts":"text.bubble", "Contexts":"folder"][s] ?? "circle" }
+}
+
+@main struct MusaApp: App {
+    var body: some Scene { WindowGroup { ContentView().frame(minWidth: 900, minHeight: 620).preferredColorScheme(.dark) }.windowStyle(.hiddenTitleBar) }
+}
