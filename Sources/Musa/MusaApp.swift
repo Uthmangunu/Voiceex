@@ -4,11 +4,19 @@ import AVFoundation
 import ApplicationServices
 import ServiceManagement
 
-private func musaFnTapCallback(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent, refcon: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
-    guard type == .flagsChanged, let refcon else { return Unmanaged.passUnretained(event) }
+private func musaInputTapCallback(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent, refcon: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
+    guard let refcon else { return Unmanaged.passUnretained(event) }
     let engine = Unmanaged<VoiceEngine>.fromOpaque(refcon).takeUnretainedValue()
-    let down = event.flags.contains(.maskSecondaryFn)
-    Task { @MainActor in engine.handleFn(down) }
+    if type == .flagsChanged {
+        let down = event.flags.contains(.maskSecondaryFn)
+        Task { @MainActor in engine.handleFn(down) }
+    } else if type == .otherMouseDown || type == .otherMouseUp {
+        let button = Int(event.getIntegerValueField(.mouseEventButtonNumber))
+        guard button == 3 || button == 4 else { return Unmanaged.passUnretained(event) }
+        Task { @MainActor in engine.handleSideMouse(button: button, down: type == .otherMouseDown) }
+        // MUSA owns the side buttons while running, so they do not also navigate back/forward.
+        return nil
+    }
     return Unmanaged.passUnretained(event)
 }
 
@@ -49,7 +57,7 @@ struct FloatingListeningOrb: View {
         .onAppear { withAnimation(.linear(duration: 2.4).repeatForever(autoreverses: false)) { spinning = true } }
     }
     private var title: String { ["listening":"Listening", "transcribing":"Transcribing", "refining":"Refining", "inserting":"Inserting", "done":"Done"][state.phase] ?? "Working" }
-    private var subtitle: String { ["listening":"Release Fn to finish", "transcribing":"Recognizing your words", "refining":"Minor local cleanup", "inserting":"Typing at your cursor", "done":"Inserted and saved"][state.phase] ?? "Please wait" }
+    private var subtitle: String { ["listening":"Release Fn or mouse button", "transcribing":"Recognizing your words", "refining":"Correcting punctuation", "inserting":"Typing at your cursor", "done":"Inserted and saved"][state.phase] ?? "Please wait" }
 }
 
 @MainActor final class FloatingOrbController {
@@ -137,7 +145,7 @@ struct MusaItem: Identifiable, Codable, Equatable {
 }
 
 @MainActor final class VoiceEngine: NSObject, ObservableObject, AVAudioRecorderDelegate {
-    @Published var state = "Hold Fn to speak"
+    @Published var state = "Hold Fn or a mouse side button to speak"
     @Published var listening = false
     @Published var level: CGFloat = 0
     @Published var error: String?
@@ -153,6 +161,8 @@ struct MusaItem: Identifiable, Codable, Equatable {
     private var targetTextBefore = ""
     private var targetSelection = CFRange(location: 0, length: 0)
     private var fnHeld = false
+    private var sideMouseButtonsHeld: Set<Int> = []
+    private var manualStart = false
     private var lockedListening = false
     private var pendingFinish: DispatchWorkItem?
     private let floatingOrb = FloatingOrbController()
@@ -165,9 +175,11 @@ struct MusaItem: Identifiable, Codable, Equatable {
         self.store = store
         let prompt = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(prompt)
-        let mask = CGEventMask(1) << CGEventType.flagsChanged.rawValue
+        let mask = [CGEventType.flagsChanged, .otherMouseDown, .otherMouseUp].reduce(CGEventMask(0)) {
+            $0 | (CGEventMask(1) << $1.rawValue)
+        }
         let pointer = Unmanaged.passUnretained(self).toOpaque()
-        if let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly, eventsOfInterest: mask, callback: musaFnTapCallback, userInfo: pointer) {
+        if let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask, callback: musaInputTapCallback, userInfo: pointer) {
             eventTap = tap
             let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
             tapSource = source; CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes); CGEvent.tapEnable(tap: tap, enable: true)
@@ -199,6 +211,22 @@ struct MusaItem: Identifiable, Codable, Equatable {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.46, execute: work)
         }
     }
+    func handleSideMouse(button: Int, down: Bool) {
+        guard button == 3 || button == 4 else { return }
+        if down {
+            guard !sideMouseButtonsHeld.contains(button) else { return }
+            sideMouseButtonsHeld.insert(button)
+            pendingFinish?.cancel(); pendingFinish = nil
+            if !listening {
+                lockedListening = false
+                captureTarget()
+                begin()
+            }
+        } else {
+            sideMouseButtonsHeld.remove(button)
+            if sideMouseButtonsHeld.isEmpty && !fnHeld && !lockedListening { finish() }
+        }
+    }
     private func captureTarget() {
         targetPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
         targetWasExternal = targetPID != 0 && targetPID != getpid()
@@ -226,13 +254,18 @@ struct MusaItem: Identifiable, Codable, Equatable {
             nearbyContext = "Active app: \(appName). Text near cursor: \(excerpt)"
         }
     }
-    func toggle() { listening ? finish() : begin() }
+    func toggle() {
+        if listening { finish() }
+        else { manualStart = true; captureTarget(); begin() }
+    }
     func begin() {
         guard !listening, !processing else { state = "Please wait for the current dictation to finish"; return }
         AVCaptureDevice.requestAccess(for: .audio) { [weak self] allowed in
             Task { @MainActor in
                 guard let self else { return }
-                if allowed && self.fnHeld { self.record() } else if !allowed { self.deny() }
+                let triggerStillActive = self.fnHeld || !self.sideMouseButtonsHeld.isEmpty || self.lockedListening || self.manualStart
+                self.manualStart = false
+                if allowed && triggerStillActive { self.record() } else if !allowed { self.deny() }
             }
         }
     }
@@ -245,7 +278,7 @@ struct MusaItem: Identifiable, Codable, Equatable {
         let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false]
         do {
             recorder = try AVAudioRecorder(url: url, settings: settings); recorder?.isMeteringEnabled = true; recorder?.record()
-            listening = true; state = "Listening… release Fn to transcribe"
+            listening = true; state = "Listening… release Fn or the mouse side button"
             floatingOrb.show(phase: "listening")
             meter = Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.updateMeter() }
@@ -257,7 +290,7 @@ struct MusaItem: Identifiable, Codable, Equatable {
         guard listening else { return }
         recorder?.stop(); meter?.invalidate(); meter = nil; listening = false; level = 0; floatingOrb.setPhase("transcribing")
         let duration = Date().timeIntervalSince(recordingStartedAt)
-        guard duration >= 0.35, peakPower > -46 else { floatingOrb.hide(); state = "No speech detected — hold Fn and try again"; return }
+        guard duration >= 0.35, peakPower > -46 else { floatingOrb.hide(); state = "No speech detected — hold Fn or a mouse side button and try again"; return }
         state = "Transcribing locally…"
         processing = true; generationID = UUID(); let id = generationID
         guard let audio = recorder?.url else { return }
@@ -276,7 +309,7 @@ struct MusaItem: Identifiable, Codable, Equatable {
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let corrected = applyVoiceCorrections(text)
-            if corrected.split(whereSeparator: { $0.isWhitespace }).count >= 7 { await MainActor.run { if self.generationID == id { self.floatingOrb.setPhase("refining") } } }
+            if corrected.split(whereSeparator: { $0.isWhitespace }).count >= 4 { await MainActor.run { if self.generationID == id { self.floatingOrb.setPhase("refining") } } }
             let candidate = corrected.isEmpty ? "" : await smartRewrite(corrected, personal: prompt, nearby: nearby)
             let refined = preservesSpeakerWords(original: corrected, edited: candidate) ? candidate : corrected
             await MainActor.run {
@@ -287,7 +320,7 @@ struct MusaItem: Identifiable, Codable, Equatable {
                     let polished = self.polish(refined.isEmpty ? corrected : refined)
                     self.store?.add(kind: "Transcript", body: polished)
                     if self.targetWasExternal { self.floatingOrb.setPhase("inserting"); self.insertAtCursor(polished) } else { self.floatingOrb.complete() }
-                    self.state = self.targetWasExternal ? "Inserted and saved — hold Fn to speak again" : "Saved — hold Fn to speak again"
+                    self.state = self.targetWasExternal ? "Inserted and saved — hold Fn or a mouse side button" : "Saved — hold Fn or a mouse side button"
                 }
             }
         } catch { await MainActor.run { self.processing = false; self.floatingOrb.hide() }; await fail(error.localizedDescription) }
@@ -317,15 +350,18 @@ struct MusaItem: Identifiable, Codable, Equatable {
         for word in source {
             if let index = remaining.firstIndex(of: word) { kept += 1; remaining.remove(at: index) }
         }
-        return Double(kept) / Double(source.count) >= 0.82
+        let ratio = Double(kept) / Double(source.count)
+        let minimum = source.count < 7 ? 0.74 : 0.82
+        return ratio >= minimum
     }
     private nonisolated func smartRewrite(_ raw: String, personal: String, nearby: String) async -> String {
-        if raw.split(whereSeparator: { $0.isWhitespace }).count < 7 { return raw }
+        if raw.split(whereSeparator: { $0.isWhitespace }).count < 4 { return raw }
         guard FileManager.default.fileExists(atPath: "/opt/homebrew/bin/ollama") else { return raw }
         let instruction = """
         You are MUSA's conservative dictation proofreader. Return ONLY the final dictated text, with no explanation or quotes.
         Preserve the speaker's exact vocabulary, phrasing, personality, slang, sentence order, and level of formality.
-        Make MINOR edits only: punctuation, capitalization, obvious filler removal, and clear self-corrections such as “scratch that” or “I mean”.
+        Make MINOR edits only: punctuation, capitalization, obvious filler removal, clear self-corrections such as “scratch that” or “I mean”, and obvious transcription spelling errors.
+        Correct a word only when the intended word is strongly supported by the sentence, personal profile, or nearby text. Otherwise keep it unchanged.
         Never paraphrase, summarize, professionalize, embellish, replace casual language, or make the speaker sound like AI.
         Format as bullets or numbered lines only when the speaker explicitly requests list format or clearly dictates a sequence of separate items.
         Use nearby text only for capitalization, spacing, and whether the new text continues a sentence. Never imitate its tone.
@@ -348,16 +384,18 @@ struct MusaItem: Identifiable, Codable, Equatable {
             return clean.isEmpty ? raw : clean
         } catch { return raw }
     }
-    private func fail(_ message: String) async { await MainActor.run { error = message; state = "Hold Fn to speak" } }
+    private func fail(_ message: String) async { await MainActor.run { error = message; state = "Hold Fn or a mouse side button to speak" } }
     private func polish(_ value: String) -> String {
         var text = value.trimmingCharacters(in: .whitespacesAndNewlines)
         for (source, replacement) in store?.learnedCorrections ?? [:] { text = text.replacingOccurrences(of: source, with: replacement, options: .caseInsensitive) }
-        let replacements = [(" new paragraph ", "\n\n"), (" new line ", "\n"), (" comma", ","), (" period", "."), (" question mark", "?"), (" exclamation mark", "!")]
+        let replacements = [(" new paragraph ", "\n\n"), (" new line ", "\n"), (" comma", ","), (" full stop", "."), (" period", "."), (" colon", ":"), (" semicolon", ";"), (" question mark", "?"), (" exclamation mark", "!")]
         for (spoken, mark) in replacements { text = text.replacingOccurrences(of: spoken, with: mark, options: .caseInsensitive) }
         text = text.replacingOccurrences(of: #"\b(um+|uh+|erm)\b[,.]?\s*"#, with: "", options: [.regularExpression, .caseInsensitive])
-        text = text.replacingOccurrences(of: #"\s+([,.!?])"#, with: "$1", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"\s+([,.;:!?])"#, with: "$1", options: .regularExpression)
+        text = text.replacingOccurrences(of: #"\bi\b"#, with: "I", options: [.regularExpression, .caseInsensitive])
         if let first = text.first { text.replaceSubrange(text.startIndex...text.startIndex, with: String(first).uppercased()) }
-        if let last = text.last, !".!?".contains(last) { text += "." }
+        let wordCount = text.split(whereSeparator: { $0.isWhitespace }).count
+        if wordCount >= 5, let last = text.last, !".!?:;".contains(last) { text += "." }
         return text
     }
     private func insertAtCursor(_ text: String) {
@@ -516,7 +554,7 @@ struct ContentView: View {
                 Text("MUSA keeps the words yours.").foregroundStyle(.secondary).padding(.top, 5)
                 Button { voice.toggle() } label: { Orb(active: voice.listening, level: voice.level).scaleEffect(1.13).padding(.vertical, 24) }.buttonStyle(.plain).padding(.top, 12)
                 Text(voice.state).font(.system(size: 15, weight: .semibold)).padding(.top, 5)
-                Text("Hold Fn to dictate  •  Double-tap Fn for hands-free").font(.caption).foregroundStyle(.tertiary).padding(.top, 6)
+                Text("Hold Fn or mouse side button  •  Double-tap Fn for hands-free").font(.caption).foregroundStyle(.tertiary).padding(.top, 6)
                 HStack(spacing: 8) { capability("waveform", "Local Whisper"); capability("wand.and.stars", "Light edit"); capability("lock.fill", "Private") }.padding(.top, 27)
             }.padding(26).frame(maxWidth: 530).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28)).overlay(RoundedRectangle(cornerRadius: 28).stroke(LinearGradient(colors: [.white.opacity(0.18), .purple.opacity(0.16), .clear], startPoint: .topLeading, endPoint: .bottomTrailing)))
             Spacer(minLength: 26)

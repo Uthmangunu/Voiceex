@@ -1,10 +1,11 @@
 # MUSA
 
-MUSA is a private, local-first voice typing assistant for macOS. Hold **Fn**, speak naturally, and release: MUSA transcribes, intelligently formats, inserts the result at your cursor, and saves the transcript. Double-tap **Fn** for hands-free listening, then tap **Fn** once to finish.
+MUSA is a private, local-first voice typing assistant for macOS. Hold **Fn** or either mouse side button, speak naturally, and release: MUSA transcribes, intelligently formats, inserts the result at your cursor, and saves the transcript. Double-tap **Fn** for hands-free listening, then tap **Fn** once to finish.
 
 ## What MUSA does
 
 - Types into standard macOS text fields without taking focus.
+- Supports hold-to-talk with common mouse back/forward side buttons.
 - Shows a bottom-center, audio-reactive listening pill.
 - Rejects empty and silent recordings.
 - Transcribes locally with the open-source Whisper engine.
@@ -52,6 +53,14 @@ Because this development build is ad-hoc signed, each newly compiled version has
 
 Double-tapping Fn is treated exactly like continuing to hold Fn: recording remains active after both keys are released until the next Fn press. The double-tap window is 460 milliseconds.
 
+### Mouse side-button dictation
+
+1. Put the cursor in a text field.
+2. Hold either mouse side button while speaking.
+3. Release it to transcribe and insert the result.
+
+MUSA captures the two common side buttons (macOS button numbers 4 and 5), so they do not also trigger browser back/forward navigation while MUSA is running. Regular left click, right click, and scroll-wheel click are unchanged.
+
 ### Personal vocabulary
 
 Open **Vocabulary**, press `+`, and add:
@@ -69,11 +78,12 @@ Open **Contexts** and describe recurring background such as your work, projects,
 
 ## Smart formatting
 
-After Whisper produces raw text of seven words or more, MUSA asks local Llama 3.2 to:
+After Whisper produces raw text of four words or more, MUSA asks local Llama 3.2 to:
 
 - Remove filler words and clear false starts.
 - Handle phrases such as “scratch that” and “I mean”.
 - Format paragraphs, lists, capitalization, and punctuation.
+- Correct an obvious transcription spelling error when the sentence, vocabulary, or nearby text strongly supports it.
 - Preserve slang, personality, names, numbers, and intent.
 - Continue naturally from text near the cursor.
 - Keep chats casual and longer documents structured.
@@ -186,6 +196,27 @@ Build:
 ```sh
 swift build -c release
 ```
+
+### Automatic local updates
+
+Run this once to connect the installed app to GitHub:
+
+```sh
+./scripts/install-auto-update.zsh
+```
+
+The installer creates a clean source mirror at `~/Library/Application Support/Musa/source`. This avoids macOS privacy restrictions that prevent a background LaunchAgent from reading development folders inside Documents.
+
+The per-user background updater:
+
+- Watches the mirrored `Package.swift`, `Sources`, `Resources`, and `scripts`.
+- Checks GitHub `main` every 60 seconds and accepts fast-forward updates.
+- Builds into a staging directory before touching the installed app.
+- Keeps the last working MUSA app when compilation or signing fails.
+- Signs with the first available Apple Development identity so the app keeps a stable macOS permission identity.
+- Installs successful builds at `~/Applications/MUSA.app` and reopens the app.
+
+Changes made with Codex are committed and merged into GitHub `main`; the mirror then receives them automatically. If the mirrored working tree contains local edits, the updater builds those edits but does not pull over them. Logs are stored at `~/Library/Application Support/Musa/updater/update.log`.
 
 The packaged app is assembled under `outputs/MUSA-Install/MUSA.app` and ad-hoc signed for local use.
 
