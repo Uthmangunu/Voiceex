@@ -12,11 +12,9 @@ if [[ ! -f "$MODEL" ]]; then
   curl -L --fail --progress-bar "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin" -o "$MODEL.part"
   mv "$MODEL.part" "$MODEL"
 fi
-if [[ ! -x "$ROOT/.build/release/Musa" ]]; then
-  echo "Musa: building the native app…"
-  cd "$ROOT"
-  swift build -c release
-fi
+echo "Musa: building the native app…"
+cd "$ROOT"
+swift build -c release
 APP="$ROOT/Musa.app"
 mkdir -p "$APP/Contents/MacOS"
 cp "$ROOT/.build/release/Musa" "$APP/Contents/MacOS/Musa"
