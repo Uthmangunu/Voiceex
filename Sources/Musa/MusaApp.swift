@@ -392,7 +392,6 @@ struct MusaItem: Identifiable, Codable, Equatable {
         for (spoken, mark) in replacements { text = text.replacingOccurrences(of: spoken, with: mark, options: .caseInsensitive) }
         text = text.replacingOccurrences(of: #"\b(um+|uh+|erm)\b[,.]?\s*"#, with: "", options: [.regularExpression, .caseInsensitive])
         text = text.replacingOccurrences(of: #"\s+([,.;:!?])"#, with: "$1", options: .regularExpression)
-        text = text.replacingOccurrences(of: #"([,.;:!?])([^\s\n\"'])"#, with: "$1 $2", options: .regularExpression)
         text = text.replacingOccurrences(of: #"\bi\b"#, with: "I", options: [.regularExpression, .caseInsensitive])
         if let first = text.first { text.replaceSubrange(text.startIndex...text.startIndex, with: String(first).uppercased()) }
         let wordCount = text.split(whereSeparator: { $0.isWhitespace }).count
