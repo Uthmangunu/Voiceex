@@ -1,10 +1,11 @@
 # MUSA
 
-MUSA is a private, local-first voice typing assistant for macOS. Hold **Fn**, speak naturally, and release: MUSA transcribes, intelligently formats, inserts the result at your cursor, and saves the transcript. Double-tap **Fn** for hands-free listening, then tap **Fn** once to finish.
+MUSA is a private, local-first voice typing assistant for macOS. Hold **Fn** or either mouse side button, speak naturally, and release: MUSA transcribes, intelligently formats, inserts the result at your cursor, and saves the transcript. Double-tap **Fn** for hands-free listening, then tap **Fn** once to finish.
 
 ## What MUSA does
 
 - Types into standard macOS text fields without taking focus.
+- Supports hold-to-talk with common mouse back/forward side buttons.
 - Shows a bottom-center, audio-reactive listening pill.
 - Rejects empty and silent recordings.
 - Transcribes locally with the open-source Whisper engine.
@@ -52,6 +53,14 @@ Because this development build is ad-hoc signed, each newly compiled version has
 
 Double-tapping Fn is treated exactly like continuing to hold Fn: recording remains active after both keys are released until the next Fn press. The double-tap window is 460 milliseconds.
 
+### Mouse side-button dictation
+
+1. Put the cursor in a text field.
+2. Hold either mouse side button while speaking.
+3. Release it to transcribe and insert the result.
+
+MUSA captures the two common side buttons (macOS button numbers 4 and 5), so they do not also trigger browser back/forward navigation while MUSA is running. Regular left click, right click, and scroll-wheel click are unchanged.
+
 ### Personal vocabulary
 
 Open **Vocabulary**, press `+`, and add:
@@ -69,11 +78,12 @@ Open **Contexts** and describe recurring background such as your work, projects,
 
 ## Smart formatting
 
-After Whisper produces raw text of seven words or more, MUSA asks local Llama 3.2 to:
+After Whisper produces raw text of four words or more, MUSA asks local Llama 3.2 to:
 
 - Remove filler words and clear false starts.
 - Handle phrases such as “scratch that” and “I mean”.
 - Format paragraphs, lists, capitalization, and punctuation.
+- Correct an obvious transcription spelling error when the sentence, vocabulary, or nearby text strongly supports it.
 - Preserve slang, personality, names, numbers, and intent.
 - Continue naturally from text near the cursor.
 - Keep chats casual and longer documents structured.
