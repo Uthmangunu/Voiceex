@@ -33,6 +33,7 @@ Approve these macOS permissions:
 
 - **Microphone:** required to record dictation.
 - **Accessibility:** required to detect Fn globally, inspect the focused text field, and type the result.
+- **Input Monitoring:** required for reliable global Fn and mouse side-button events on current macOS versions.
 
 Because this development build is ad-hoc signed, each newly compiled version has a different code hash. After an update, approve the newly installed MUSA under **System Settings → Privacy & Security → Accessibility**. Do not repeatedly reinstall an already working build.
 
@@ -75,6 +76,15 @@ Vocabulary is supplied to Whisper and the local editor on every dictation.
 ### Personal context
 
 Open **Contexts** and describe recurring background such as your work, projects, contacts, writing preferences, or subject matter. Context is used to disambiguate speech; it is not inserted into the output.
+
+### Dictation modes
+
+Use the sidebar selector to choose how conservatively MUSA handles structure:
+
+- **Chat** is the default. It keeps slang, contractions, casual phrasing, and sentence fragments.
+- **Work** uses clearer sentence boundaries and standard punctuation while preserving the same vocabulary and level of formality.
+
+Neither mode is allowed to professionalize, paraphrase, or replace your voice. The selected mode is remembered locally.
 
 ## Smart formatting
 
@@ -155,6 +165,7 @@ The displayed entry belongs to an older ad-hoc code hash. Run the installer once
 ### Fn does nothing
 
 - Confirm Accessibility permission.
+- Confirm Input Monitoring permission, then quit and reopen MUSA.
 - Check whether macOS maps Fn to Emoji or input-source switching.
 - Temporarily disable keyboard-remapping tools such as Karabiner.
 - Reopen MUSA.
