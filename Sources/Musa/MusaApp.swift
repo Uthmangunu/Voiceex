@@ -433,12 +433,29 @@ struct MusaItem: Identifiable, Codable, Equatable {
     private func insertAtCursor(_ text: String) {
         guard AXIsProcessTrusted() else {
             error = "Enable MUSA in System Settings → Privacy & Security → Accessibility, then reopen it to type into other apps."
+            floatingOrb.hide()
+            state = "Hold Fn or a mouse side button"
             return
         }
-        if let app = NSRunningApplication(processIdentifier: targetPID) {
-            app.activate()
+        guard let app = NSRunningApplication(processIdentifier: targetPID) else {
+            typeText(text)
+            return
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [weak self] in self?.typeText(text) }
+        if app.isActive {
+            typeText(text)
+            return
+        }
+        app.activate()
+        waitForActivation(app, text: text, attemptsLeft: 20)
+    }
+    private func waitForActivation(_ app: NSRunningApplication, text: String, attemptsLeft: Int) {
+        if app.isActive || attemptsLeft <= 0 {
+            typeText(text)
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            self?.waitForActivation(app, text: text, attemptsLeft: attemptsLeft - 1)
+        }
     }
     private func typeText(_ text: String) {
         let units = Array(text.utf16)
