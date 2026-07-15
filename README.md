@@ -33,6 +33,7 @@ Approve these macOS permissions:
 
 - **Microphone:** required to record dictation.
 - **Accessibility:** required to detect Fn globally, inspect the focused text field, and type the result.
+- **Input Monitoring:** required for reliable global Fn and mouse side-button events on current macOS versions.
 
 Because this development build is ad-hoc signed, each newly compiled version has a different code hash. After an update, approve the newly installed MUSA under **System Settings → Privacy & Security → Accessibility**. Do not repeatedly reinstall an already working build.
 
@@ -75,6 +76,15 @@ Vocabulary is supplied to Whisper and the local editor on every dictation.
 ### Personal context
 
 Open **Contexts** and describe recurring background such as your work, projects, contacts, writing preferences, or subject matter. Context is used to disambiguate speech; it is not inserted into the output.
+
+### Dictation modes
+
+Use the sidebar selector to choose how conservatively MUSA handles structure:
+
+- **Chat** is the default. It keeps slang, contractions, casual phrasing, and sentence fragments.
+- **Work** uses clearer sentence boundaries and standard punctuation while preserving the same vocabulary and level of formality.
+
+Neither mode is allowed to professionalize, paraphrase, or replace your voice. The selected mode is remembered locally.
 
 ## Smart formatting
 
@@ -155,6 +165,7 @@ The displayed entry belongs to an older ad-hoc code hash. Run the installer once
 ### Fn does nothing
 
 - Confirm Accessibility permission.
+- Confirm Input Monitoring permission, then quit and reopen MUSA.
 - Check whether macOS maps Fn to Emoji or input-source switching.
 - Temporarily disable keyboard-remapping tools such as Karabiner.
 - Reopen MUSA.
@@ -219,34 +230,6 @@ The per-user background updater:
 Changes made with Codex are committed and merged into GitHub `main`; the mirror then receives them automatically. If the mirrored working tree contains local edits, the updater builds those edits but does not pull over them. Logs are stored at `~/Library/Application Support/Musa/updater/update.log`.
 
 The packaged app is assembled under `outputs/MUSA-Install/MUSA.app` and ad-hoc signed for local use.
-
-## Python prototype (voiceex-cli)
-
-The repo also contains a small, separate Python command-line prototype (`main.py`, `audio.py`, `transcribe.py`, `clean.py`, `inject.py`, `config.py`, `ui.py`) — an earlier, lighter-weight experiment with the same hold-to-talk → transcribe → clean → paste idea, now living as a proper macOS menu bar app.
-
-### Setup
-
-```sh
-python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
-ollama pull llama3.2   # optional but recommended for cleanup
-python main.py
-```
-
-Grant the running terminal/Python process **Accessibility** and **Input Monitoring** in System Settings → Privacy & Security the first time — without both, the global hotkey silently does nothing.
-
-### Using it
-
-- Hold **Right Option (⌥)** to record, release to transcribe, clean up, and paste at the cursor.
-- A menu bar icon shows status: 🎙️ idle, 🔴 recording, ⏳ processing.
-- Pick **Work Mode** or **Chat Mode** from the menu bar to change how the transcript gets cleaned up (professional vs. casual tone). The mode applies to the *next* recording you start.
-- The menu also shows a preview of your last cleaned transcript.
-- Processing is serialized: if you start a new recording while a previous one is still transcribing/cleaning/pasting, it queues and runs after, in order — so text can never get pasted out of sequence.
-- If a key-release event is ever dropped by macOS, a recording auto-stops after `MAX_RECORDING_SECONDS` (default 60s) instead of leaving the hotkey stuck.
-- Set `DEBUG_KEYS = True` in `config.py` to log every raw key event pynput sees — useful if the hotkey doesn't seem to fire, since it shows you exactly what key object your hardware/layout actually sends.
-
-Config lives in `config.py`: hotkey, Whisper model size (`small` by default), Ollama host/model, and the per-mode cleanup prompts.
 
 ## Current limitations
 

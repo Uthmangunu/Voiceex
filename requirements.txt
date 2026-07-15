@@ -1,7 +1,0 @@
-faster-whisper
-sounddevice
-numpy
-pynput
-pyperclip
-requests
-rumps
