@@ -13,3 +13,9 @@ work/
 # User data and downloaded models are intentionally never stored in this repo
 Library/
 *.wav
+
+# Python prototype (voiceex-cli)
+__pycache__/
+*.pyc
+venv/
+.venv/

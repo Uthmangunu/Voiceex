@@ -220,6 +220,34 @@ Changes made with Codex are committed and merged into GitHub `main`; the mirror 
 
 The packaged app is assembled under `outputs/MUSA-Install/MUSA.app` and ad-hoc signed for local use.
 
+## Python prototype (voiceex-cli)
+
+The repo also contains a small, separate Python command-line prototype (`main.py`, `audio.py`, `transcribe.py`, `clean.py`, `inject.py`, `config.py`, `ui.py`) — an earlier, lighter-weight experiment with the same hold-to-talk → transcribe → clean → paste idea, now living as a proper macOS menu bar app.
+
+### Setup
+
+```sh
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+ollama pull llama3.2   # optional but recommended for cleanup
+python main.py
+```
+
+Grant the running terminal/Python process **Accessibility** and **Input Monitoring** in System Settings → Privacy & Security the first time — without both, the global hotkey silently does nothing.
+
+### Using it
+
+- Hold **Right Option (⌥)** to record, release to transcribe, clean up, and paste at the cursor.
+- A menu bar icon shows status: 🎙️ idle, 🔴 recording, ⏳ processing.
+- Pick **Work Mode** or **Chat Mode** from the menu bar to change how the transcript gets cleaned up (professional vs. casual tone). The mode applies to the *next* recording you start.
+- The menu also shows a preview of your last cleaned transcript.
+- Processing is serialized: if you start a new recording while a previous one is still transcribing/cleaning/pasting, it queues and runs after, in order — so text can never get pasted out of sequence.
+- If a key-release event is ever dropped by macOS, a recording auto-stops after `MAX_RECORDING_SECONDS` (default 60s) instead of leaving the hotkey stuck.
+- Set `DEBUG_KEYS = True` in `config.py` to log every raw key event pynput sees — useful if the hotkey doesn't seem to fire, since it shows you exactly what key object your hardware/layout actually sends.
+
+Config lives in `config.py`: hotkey, Whisper model size (`small` by default), Ollama host/model, and the per-mode cleanup prompts.
+
 ## Current limitations
 
 - English Whisper model only. MUSA uses `small.en` for stronger accent and proper-noun recognition than `base.en`.

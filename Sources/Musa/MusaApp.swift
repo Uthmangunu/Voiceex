@@ -3,6 +3,7 @@ import AppKit
 import AVFoundation
 import ApplicationServices
 import ServiceManagement
+import IOKit.hid
 
 private func musaInputTapCallback(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent, refcon: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
     guard let refcon else { return Unmanaged.passUnretained(event) }
@@ -18,6 +19,14 @@ private func musaInputTapCallback(proxy: CGEventTapProxy, type: CGEventType, eve
         return nil
     }
     return Unmanaged.passUnretained(event)
+}
+
+enum DictationMode: String, CaseIterable, Identifiable {
+    case work = "Work"
+    case chat = "Chat"
+    var id: String { rawValue }
+    var icon: String { self == .work ? "briefcase.fill" : "bubble.left.fill" }
+    var subtitle: String { self == .work ? "Polished, professional tone" : "Casual, keep it natural" }
 }
 
 @MainActor final class LaunchAtLogin: ObservableObject {
@@ -149,6 +158,9 @@ struct MusaItem: Identifiable, Codable, Equatable {
     @Published var listening = false
     @Published var level: CGFloat = 0
     @Published var error: String?
+    @Published var mode: DictationMode = DictationMode(rawValue: UserDefaults.standard.string(forKey: "MusaMode") ?? "Work") ?? .work {
+        didSet { UserDefaults.standard.set(mode.rawValue, forKey: "MusaMode") }
+    }
     private var recorder: AVAudioRecorder?
     private var meter: Timer?
     private var localMonitor: Any?, globalMonitor: Any?
@@ -170,11 +182,18 @@ struct MusaItem: Identifiable, Codable, Equatable {
     private var peakPower: Float = -160
     private var generationID = UUID()
     private var processing = false
+    private var stuckHoldWatchdog: DispatchWorkItem?
 
     func start(store: MusaStore) {
         self.store = store
         let prompt = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(prompt)
+        if IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted {
+            _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+            if IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted {
+                error = "Enable MUSA in System Settings → Privacy & Security → Input Monitoring, then reopen it. Without this permission the Fn key (and mouse side buttons) can look like they \"do nothing\" — Accessibility alone is not enough."
+            }
+        }
         let mask = [CGEventType.flagsChanged, .otherMouseDown, .otherMouseUp].reduce(CGEventMask(0)) {
             $0 | (CGEventMask(1) << $1.rawValue)
         }
@@ -203,7 +222,15 @@ struct MusaItem: Identifiable, Codable, Equatable {
                 state = "Hands-free listening — tap Fn to finish"; return
             }
             captureTarget(); begin()
+            let watchdog = DispatchWorkItem { [weak self] in
+                guard let self, self.fnHeld, !self.lockedListening else { return }
+                self.fnHeld = false
+                self.finish()
+            }
+            stuckHoldWatchdog = watchdog
+            DispatchQueue.main.asyncAfter(deadline: .now() + 120, execute: watchdog)
         } else if !lockedListening {
+            stuckHoldWatchdog?.cancel(); stuckHoldWatchdog = nil
             let work = DispatchWorkItem { [weak self] in
                 Task { @MainActor in self?.pendingFinish = nil; self?.finish() }
             }
@@ -296,13 +323,14 @@ struct MusaItem: Identifiable, Codable, Equatable {
         guard let audio = recorder?.url else { return }
         let prompt = store?.transcriptionPrompt ?? ""
         let context = nearbyContext
-        Task.detached { [weak self] in await self?.transcribe(audio, prompt: prompt, nearby: context, id: id) }
+        let mode = self.mode
+        Task.detached { [weak self] in await self?.transcribe(audio, prompt: prompt, nearby: context, mode: mode, id: id) }
     }
-    private nonisolated func transcribe(_ audio: URL, prompt: String, nearby: String, id: UUID) async {
+    private nonisolated func transcribe(_ audio: URL, prompt: String, nearby: String, mode: DictationMode, id: UUID) async {
         let model = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Musa/models/ggml-small.en.bin")
         guard FileManager.default.fileExists(atPath: model.path) else { await fail("Model missing. Quit Musa and run ./run-musa.command again."); return }
         let task = Process(); let pipe = Pipe(); task.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/whisper-cli")
-        task.arguments = ["-m", model.path, "-f", audio.path, "--no-timestamps", "--no-prints", "-l", "en", "-t", "4"] + (prompt.isEmpty ? [] : ["--prompt", prompt])
+        task.arguments = ["-m", model.path, "-f", audio.path, "--no-timestamps", "--no-prints", "-l", "en", "-t", "4", "--beam-size", "5", "--best-of", "5"] + (prompt.isEmpty ? [] : ["--prompt", prompt])
         task.standardOutput = pipe; task.standardError = Pipe()
         do {
             try task.run(); task.waitUntilExit()
@@ -310,7 +338,7 @@ struct MusaItem: Identifiable, Codable, Equatable {
             let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let corrected = applyVoiceCorrections(text)
             if corrected.split(whereSeparator: { $0.isWhitespace }).count >= 4 { await MainActor.run { if self.generationID == id { self.floatingOrb.setPhase("refining") } } }
-            let candidate = corrected.isEmpty ? "" : await smartRewrite(corrected, personal: prompt, nearby: nearby)
+            let candidate = corrected.isEmpty ? "" : await smartRewrite(corrected, personal: prompt, nearby: nearby, mode: mode)
             let refined = preservesSpeakerWords(original: corrected, edited: candidate) ? candidate : corrected
             await MainActor.run {
                 guard self.generationID == id else { return }
@@ -354,15 +382,19 @@ struct MusaItem: Identifiable, Codable, Equatable {
         let minimum = source.count < 7 ? 0.74 : 0.82
         return ratio >= minimum
     }
-    private nonisolated func smartRewrite(_ raw: String, personal: String, nearby: String) async -> String {
+    private nonisolated func smartRewrite(_ raw: String, personal: String, nearby: String, mode: DictationMode) async -> String {
         if raw.split(whereSeparator: { $0.isWhitespace }).count < 4 { return raw }
         guard FileManager.default.fileExists(atPath: "/opt/homebrew/bin/ollama") else { return raw }
+        let modeGuidance = mode == .work
+            ? "This is WORK MODE: prefer complete sentences and standard grammar suitable for professional correspondence, while keeping the speaker's meaning and vocabulary intact."
+            : "This is CHAT MODE: keep contractions, casual phrasing, and an informal tone. Do not formalize the language or smooth out casual sentence fragments."
         let instruction = """
         You are MUSA's conservative dictation proofreader. Return ONLY the final dictated text, with no explanation or quotes.
         Preserve the speaker's exact vocabulary, phrasing, personality, slang, sentence order, and level of formality.
         Make MINOR edits only: punctuation, capitalization, obvious filler removal, clear self-corrections such as “scratch that” or “I mean”, and obvious transcription spelling errors.
         Correct a word only when the intended word is strongly supported by the sentence, personal profile, or nearby text. Otherwise keep it unchanged.
         Never paraphrase, summarize, professionalize, embellish, replace casual language, or make the speaker sound like AI.
+        \(modeGuidance)
         Format as bullets or numbered lines only when the speaker explicitly requests list format or clearly dictates a sequence of separate items.
         Use nearby text only for capitalization, spacing, and whether the new text continues a sentence. Never imitate its tone.
         Preserve names and numbers exactly as provided by transcription. Never add new facts.
@@ -491,7 +523,14 @@ struct ContentView: View {
                     Text("YOUR VOICE, YOUR SPACE").font(.system(size: 7, weight: .semibold)).tracking(0.8).foregroundStyle(.purple.opacity(0.92)).lineLimit(1)
                 }
                 Spacer(minLength: 0)
-            }.padding(10).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 15)).overlay(RoundedRectangle(cornerRadius: 15).stroke(.white.opacity(0.09))).padding(.bottom, 18)
+            }.padding(10).background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 15)).overlay(RoundedRectangle(cornerRadius: 15).stroke(.white.opacity(0.09))).padding(.bottom, 14)
+            Text("DICTATION MODE").font(.system(size: 9, weight: .bold)).tracking(1.3).foregroundStyle(.tertiary).padding(.horizontal, 10)
+            Picker("", selection: $voice.mode) {
+                ForEach(DictationMode.allCases) { m in
+                    Label(m.rawValue, systemImage: m.icon).tag(m)
+                }
+            }.pickerStyle(.segmented).labelsHidden().padding(.horizontal, 10).padding(.bottom, 4)
+            Text(voice.mode.subtitle).font(.system(size: 10)).foregroundStyle(.secondary).padding(.horizontal, 10).padding(.bottom, 16)
             Text("LIBRARY").font(.system(size: 9, weight: .bold)).tracking(1.3).foregroundStyle(.tertiary).padding(.horizontal, 10)
             ForEach(sections, id: \.self) { section in
                 Button { store.section = section; store.selectedID = nil } label: {
@@ -555,7 +594,7 @@ struct ContentView: View {
                 Button { voice.toggle() } label: { Orb(active: voice.listening, level: voice.level).scaleEffect(1.13).padding(.vertical, 24) }.buttonStyle(.plain).padding(.top, 12)
                 Text(voice.state).font(.system(size: 15, weight: .semibold)).padding(.top, 5)
                 Text("Hold Fn or mouse side button  •  Double-tap Fn for hands-free").font(.caption).foregroundStyle(.tertiary).padding(.top, 6)
-                HStack(spacing: 8) { capability("waveform", "Local Whisper"); capability("wand.and.stars", "Light edit"); capability("lock.fill", "Private") }.padding(.top, 27)
+                HStack(spacing: 8) { capability(voice.mode.icon, "\(voice.mode.rawValue) Mode"); capability("waveform", "Local Whisper"); capability("lock.fill", "Private") }.padding(.top, 27)
             }.padding(26).frame(maxWidth: 530).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28)).overlay(RoundedRectangle(cornerRadius: 28).stroke(LinearGradient(colors: [.white.opacity(0.18), .purple.opacity(0.16), .clear], startPoint: .topLeading, endPoint: .bottomTrailing)))
             Spacer(minLength: 26)
         }.frame(maxWidth: .infinity, maxHeight: .infinity).padding(30)
