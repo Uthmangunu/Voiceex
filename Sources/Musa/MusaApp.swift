@@ -189,8 +189,8 @@ struct MusaItem: Identifiable, Codable, Equatable {
         let prompt = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(prompt)
         if IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted {
-            _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
-            if IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted {
+            let requestAccepted = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+            if !requestAccepted {
                 error = "Enable MUSA in System Settings → Privacy & Security → Input Monitoring, then reopen it. Without this permission the Fn key (and mouse side buttons) can look like they \"do nothing\" — Accessibility alone is not enough."
             }
         }
