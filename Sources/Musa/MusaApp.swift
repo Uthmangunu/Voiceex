@@ -8,14 +8,22 @@ import IOKit.hid
 private func musaInputTapCallback(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent, refcon: UnsafeMutableRawPointer?) -> Unmanaged<CGEvent>? {
     guard let refcon else { return Unmanaged.passUnretained(event) }
     let engine = Unmanaged<VoiceEngine>.fromOpaque(refcon).takeUnretainedValue()
+    // The tap's run loop source is added to the main run loop, so this callback always runs on the
+    // main thread even though the compiler can't see that through the C callback boundary.
+    let trigger = MainActor.assumeIsolated { engine.settings?.trigger ?? .fn }
     if type == .flagsChanged {
-        let down = event.flags.contains(.maskSecondaryFn)
-        Task { @MainActor in engine.handleFn(down) }
+        guard let mask = trigger.modifierMask else { return Unmanaged.passUnretained(event) }
+        if let keyCode = trigger.keyCode {
+            guard CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)) == keyCode else { return Unmanaged.passUnretained(event) }
+        }
+        let down = event.flags.contains(mask)
+        Task { @MainActor in engine.handleTriggerDown(down) }
     } else if type == .otherMouseDown || type == .otherMouseUp {
+        guard let configuredButton = trigger.mouseButton else { return Unmanaged.passUnretained(event) }
         let button = Int(event.getIntegerValueField(.mouseEventButtonNumber))
-        guard button == 3 || button == 4 else { return Unmanaged.passUnretained(event) }
-        Task { @MainActor in engine.handleSideMouse(button: button, down: type == .otherMouseDown) }
-        // MUSA owns the side buttons while running, so they do not also navigate back/forward.
+        guard button == configuredButton else { return Unmanaged.passUnretained(event) }
+        Task { @MainActor in engine.handleTriggerDown(type == .otherMouseDown) }
+        // MUSA owns the configured mouse button while running, so it does not also navigate back/forward.
         return nil
     }
     return Unmanaged.passUnretained(event)
@@ -48,34 +56,32 @@ struct FloatingListeningOrb: View {
     @ObservedObject var state: FloatingOrbState
     @State private var spinning = false
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 7) {
             ZStack {
-                Circle().fill(RadialGradient(colors: state.phase == "done" ? [.white, .green, .teal] : [.white, .purple, .indigo], center: .topLeading, startRadius: 1, endRadius: 22)).shadow(color: (state.phase == "done" ? Color.green : .purple).opacity(0.75), radius: 8)
-                Circle().trim(from: 0.08, to: state.phase == "listening" ? 0.68 : 0.42).stroke(.white.opacity(0.75), style: StrokeStyle(lineWidth: 1.8, lineCap: .round)).padding(6).rotationEffect(.degrees(spinning ? 360 : 0))
-                if state.phase == "done" { Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(.white) }
-            }.frame(width: 34 + state.level * 5, height: 34 + state.level * 5).frame(width: 42, height: 42)
-            VStack(alignment: .leading, spacing: 2) { Text(title).font(.system(size: 13, weight: .semibold)); Text(subtitle).font(.system(size: 9)).foregroundStyle(.secondary) }
+                Circle().fill(RadialGradient(colors: state.phase == "done" ? [.white, .green, .teal] : [.white, .purple, .indigo], center: .topLeading, startRadius: 1, endRadius: 11)).shadow(color: (state.phase == "done" ? Color.green : .purple).opacity(0.75), radius: 5)
+                Circle().trim(from: 0.08, to: state.phase == "listening" ? 0.68 : 0.42).stroke(.white.opacity(0.75), style: StrokeStyle(lineWidth: 1.3, lineCap: .round)).padding(3).rotationEffect(.degrees(spinning ? 360 : 0))
+                if state.phase == "done" { Image(systemName: "checkmark").font(.system(size: 7, weight: .bold)).foregroundStyle(.white) }
+            }.frame(width: 17 + state.level * 3, height: 17 + state.level * 3).frame(width: 20, height: 20)
             HStack(alignment: .center, spacing: 2) {
-                ForEach(0..<3) { i in Capsule().fill(state.phase == "done" ? .green : .purple).frame(width: 3, height: state.phase == "listening" ? 7 + state.level * CGFloat(10 + i * 6) : CGFloat(8 + i * 4)) }
-            }.frame(width: 17)
+                ForEach(0..<3) { i in Capsule().fill(state.phase == "done" ? .green : .purple).frame(width: 2.5, height: state.phase == "listening" ? 5 + state.level * CGFloat(7 + i * 4) : CGFloat(5 + i * 3)) }
+            }.frame(width: 13, height: 20)
         }
-        .padding(.horizontal, 10).padding(.vertical, 7)
+        .padding(.horizontal, 12).padding(.vertical, 8)
         .background(.ultraThinMaterial, in: Capsule()).overlay(Capsule().stroke(.white.opacity(0.14)))
-        .frame(width: 190, height: 62)
+        .frame(width: 100, height: 34)
         .animation(.easeOut(duration: 0.09), value: state.level)
         .onAppear { withAnimation(.linear(duration: 2.4).repeatForever(autoreverses: false)) { spinning = true } }
     }
-    private var title: String { ["listening":"Listening", "transcribing":"Transcribing", "refining":"Refining", "inserting":"Inserting", "done":"Done"][state.phase] ?? "Working" }
-    private var subtitle: String { ["listening":"Release Fn or mouse button", "transcribing":"Recognizing your words", "refining":"Correcting punctuation", "inserting":"Typing at your cursor", "done":"Inserted and saved"][state.phase] ?? "Please wait" }
 }
 
 @MainActor final class FloatingOrbController {
     private let state = FloatingOrbState()
     private var panel: NSPanel?
+    weak var settings: MusaSettings?
     func show(phase: String = "listening") {
         state.phase = phase
         if panel == nil {
-            let size = NSSize(width: 190, height: 62)
+            let size = NSSize(width: 100, height: 34)
             let panel = NSPanel(contentRect: NSRect(origin: .zero, size: size), styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: false)
             panel.level = .floating
             panel.isOpaque = false; panel.backgroundColor = .clear; panel.hasShadow = false
@@ -93,7 +99,11 @@ struct FloatingListeningOrb: View {
     func setPhase(_ phase: String) { state.phase = phase; show(phase: phase) }
     func complete() {
         state.phase = "done"
-        NSSound(named: NSSound.Name("Glass"))?.play()
+        if settings?.soundEnabled != false {
+            let sound = NSSound(named: NSSound.Name("Pop"))
+            sound?.volume = 0.35
+            sound?.play()
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { [weak self] in self?.hide() }
     }
     func hide() { panel?.orderOut(nil); state.level = 0.08 }
@@ -166,14 +176,14 @@ struct MusaItem: Identifiable, Codable, Equatable {
     private var localMonitor: Any?, globalMonitor: Any?
     private var eventTap: CFMachPort?, tapSource: CFRunLoopSource?
     private weak var store: MusaStore?
+    fileprivate weak var settings: MusaSettings?
     private var targetWasExternal = false
     private var targetPID: pid_t = 0
     private var targetElement: AXUIElement?
     private var nearbyContext = ""
     private var targetTextBefore = ""
     private var targetSelection = CFRange(location: 0, length: 0)
-    private var fnHeld = false
-    private var sideMouseButtonsHeld: Set<Int> = []
+    private var triggerHeld = false
     private var manualStart = false
     private var lockedListening = false
     private var pendingFinish: DispatchWorkItem?
@@ -184,14 +194,17 @@ struct MusaItem: Identifiable, Codable, Equatable {
     private var processing = false
     private var stuckHoldWatchdog: DispatchWorkItem?
 
-    func start(store: MusaStore) {
+    func start(store: MusaStore, settings: MusaSettings) {
         self.store = store
+        self.settings = settings
+        floatingOrb.settings = settings
+        state = "Hold \(triggerPhrase) to speak"
         let prompt = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(prompt)
         if IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) != kIOHIDAccessTypeGranted {
             let requestAccepted = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
             if !requestAccepted {
-                error = "Enable MUSA in System Settings → Privacy & Security → Input Monitoring, then reopen it. Without this permission the Fn key (and mouse side buttons) can look like they \"do nothing\" — Accessibility alone is not enough."
+                error = "Enable MUSA in System Settings → Privacy & Security → Input Monitoring, then reopen it. Without this permission the trigger key (or mouse button) can look like it \"does nothing\" — Accessibility alone is not enough."
             }
         }
         let mask = [CGEventType.flagsChanged, .otherMouseDown, .otherMouseUp].reduce(CGEventMask(0)) {
@@ -204,22 +217,34 @@ struct MusaItem: Identifiable, Codable, Equatable {
             tapSource = source; CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes); CGEvent.tapEnable(tap: tap, enable: true)
         }
         let handler: (NSEvent) -> Void = { [weak self] event in
-            Task { @MainActor in self?.flagsChanged(event.modifierFlags.contains(.function)) }
+            Task { @MainActor in self?.handleFlagsChanged(event) }
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in handler(event); return event }
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: handler)
     }
-    private func flagsChanged(_ down: Bool) { handleFn(down) }
-    func handleFn(_ down: Bool) {
-        guard down != fnHeld else { return }
-        fnHeld = down
+    private var triggerPhrase: String { settings?.trigger.displayName ?? "Fn" }
+    private func handleFlagsChanged(_ event: NSEvent) {
+        guard let trigger = settings?.trigger else { return }
+        if trigger == .fn {
+            handleTriggerDown(event.modifierFlags.contains(.function))
+        } else if let keyCode = trigger.keyCode, let mask = trigger.nsModifierFlag, CGKeyCode(event.keyCode) == keyCode {
+            handleTriggerDown(event.modifierFlags.contains(mask))
+        }
+    }
+    func handleTriggerDown(_ down: Bool) {
+        guard down != triggerHeld else { return }
+        triggerHeld = down
         if down {
             if lockedListening {
                 lockedListening = false; pendingFinish?.cancel(); pendingFinish = nil; finish(); return
             }
             if pendingFinish != nil {
-                pendingFinish?.cancel(); pendingFinish = nil; lockedListening = true
-                state = "Hands-free listening — tap Fn to finish"; return
+                pendingFinish?.cancel(); pendingFinish = nil
+                if settings?.handsFreeLockEnabled == true {
+                    lockedListening = true
+                    state = "Hands-free listening — tap \(triggerPhrase) to finish"
+                }
+                return
             }
             captureTarget(); begin()
             scheduleStuckHoldWatchdog()
@@ -232,30 +257,11 @@ struct MusaItem: Identifiable, Codable, Equatable {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.46, execute: work)
         }
     }
-    func handleSideMouse(button: Int, down: Bool) {
-        guard button == 3 || button == 4 else { return }
-        if down {
-            guard !sideMouseButtonsHeld.contains(button) else { return }
-            sideMouseButtonsHeld.insert(button)
-            pendingFinish?.cancel(); pendingFinish = nil
-            if !listening {
-                lockedListening = false
-                captureTarget()
-                begin()
-            }
-            scheduleStuckHoldWatchdog()
-        } else {
-            sideMouseButtonsHeld.remove(button)
-            cancelStuckHoldWatchdogIfReleased()
-            if sideMouseButtonsHeld.isEmpty && !fnHeld && !lockedListening { finish() }
-        }
-    }
     private func scheduleStuckHoldWatchdog() {
         stuckHoldWatchdog?.cancel()
         let watchdog = DispatchWorkItem { [weak self] in
-            guard let self, !self.lockedListening, self.fnHeld || !self.sideMouseButtonsHeld.isEmpty else { return }
-            self.fnHeld = false
-            self.sideMouseButtonsHeld.removeAll()
+            guard let self, self.triggerHeld, !self.lockedListening else { return }
+            self.triggerHeld = false
             if self.listening { self.finish() }
             else { self.state = "Hold timed out — try again" }
         }
@@ -263,7 +269,7 @@ struct MusaItem: Identifiable, Codable, Equatable {
         DispatchQueue.main.asyncAfter(deadline: .now() + 120, execute: watchdog)
     }
     private func cancelStuckHoldWatchdogIfReleased() {
-        guard !fnHeld && sideMouseButtonsHeld.isEmpty else { return }
+        guard !triggerHeld else { return }
         stuckHoldWatchdog?.cancel()
         stuckHoldWatchdog = nil
     }
@@ -303,7 +309,7 @@ struct MusaItem: Identifiable, Codable, Equatable {
         AVCaptureDevice.requestAccess(for: .audio) { [weak self] allowed in
             Task { @MainActor in
                 guard let self else { return }
-                let triggerStillActive = self.fnHeld || !self.sideMouseButtonsHeld.isEmpty || self.lockedListening || self.manualStart
+                let triggerStillActive = self.triggerHeld || self.lockedListening || self.manualStart
                 self.manualStart = false
                 if allowed && triggerStillActive { self.record() } else if !allowed { self.deny() }
             }
@@ -315,10 +321,10 @@ struct MusaItem: Identifiable, Codable, Equatable {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("Musa", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = dir.appendingPathComponent("capture.wav")
-        let settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false]
+        let audioSettings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 16000, AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false]
         do {
-            recorder = try AVAudioRecorder(url: url, settings: settings); recorder?.isMeteringEnabled = true; recorder?.record()
-            listening = true; state = "Listening… release Fn or the mouse side button"
+            recorder = try AVAudioRecorder(url: url, settings: audioSettings); recorder?.isMeteringEnabled = true; recorder?.record()
+            listening = true; state = "Listening… release \(triggerPhrase)"
             floatingOrb.show(phase: "listening")
             meter = Timer.scheduledTimer(withTimeInterval: 0.04, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.updateMeter() }
@@ -331,7 +337,7 @@ struct MusaItem: Identifiable, Codable, Equatable {
         guard listening else { return }
         recorder?.stop(); meter?.invalidate(); meter = nil; listening = false; level = 0; floatingOrb.setPhase("transcribing")
         let duration = Date().timeIntervalSince(recordingStartedAt)
-        guard duration >= 0.35, peakPower > -46 else { floatingOrb.hide(); state = "No speech detected — hold Fn or a mouse side button and try again"; return }
+        guard duration >= 0.35, peakPower > -46 else { floatingOrb.hide(); state = "No speech detected — hold \(triggerPhrase) and try again"; return }
         state = "Transcribing locally…"
         processing = true; generationID = UUID(); let id = generationID
         guard let audio = recorder?.url else { return }
@@ -367,7 +373,7 @@ struct MusaItem: Identifiable, Codable, Equatable {
                         self.insertAtCursor(polished)
                     } else {
                         self.floatingOrb.complete()
-                        self.state = "Saved — hold Fn or a mouse side button"
+                        self.state = "Saved — hold \(self.triggerPhrase)"
                     }
                 }
             }
@@ -410,14 +416,14 @@ struct MusaItem: Identifiable, Codable, Equatable {
             var request = URLRequest(url: URL(string: "http://127.0.0.1:11434/api/generate")!)
             request.httpMethod = "POST"; request.timeoutInterval = 5
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try JSONSerialization.data(withJSONObject: ["model": "llama3.2:latest", "prompt": instruction, "stream": false, "keep_alive": "15m", "options": ["temperature": 0, "num_predict": 220]])
+            request.httpBody = try JSONSerialization.data(withJSONObject: ["model": "llama3.2:latest", "prompt": instruction, "stream": false, "keep_alive": "5m", "options": ["temperature": 0, "num_predict": 220]])
             let (data, _) = try await URLSession.shared.data(for: request)
             guard let object = try JSONSerialization.jsonObject(with: data) as? [String: Any], let response = object["response"] as? String else { return raw }
             let clean = response.replacingOccurrences(of: #"\u001B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])"#, with: "", options: .regularExpression).trimmingCharacters(in: .whitespacesAndNewlines)
             return clean.isEmpty ? raw : clean
         } catch { return raw }
     }
-    private func fail(_ message: String) async { await MainActor.run { error = message; state = "Hold Fn or a mouse side button to speak" } }
+    private func fail(_ message: String) async { await MainActor.run { error = message; state = "Hold \(triggerPhrase) to speak" } }
     private func polish(_ value: String) -> String {
         var text = value.trimmingCharacters(in: .whitespacesAndNewlines)
         for (source, replacement) in store?.learnedCorrections ?? [:] { text = text.replacingOccurrences(of: source, with: replacement, options: .caseInsensitive) }
@@ -479,7 +485,7 @@ struct MusaItem: Identifiable, Codable, Equatable {
             down.post(tap: .cghidEventTap); up.post(tap: .cghidEventTap)
         }
         floatingOrb.complete()
-        state = "Inserted and saved — hold Fn or a mouse side button"
+        state = "Inserted and saved — hold \(triggerPhrase)"
         scheduleCorrectionLearning(inserted: text)
     }
     private func scheduleCorrectionLearning(inserted: String) {
@@ -515,15 +521,20 @@ struct Orb: View {
                 Circle().trim(from: CGFloat(i) * 0.13, to: 0.4 + CGFloat(i) * 0.17).stroke(.white.opacity(0.45), style: StrokeStyle(lineWidth: 2, lineCap: .round)).padding(CGFloat(9 + i * 8)).rotationEffect(.degrees(spin ? Double(360 + i * 90) : Double(i * 90)))
             }
         }.frame(width: 118 + (active ? level * 18 : 0), height: 118 + (active ? level * 18 : 0))
-        .animation(.easeOut(duration: 0.08), value: level).onAppear { withAnimation(.linear(duration: 3).repeatForever(autoreverses: false)) { spin = true } }
+        .animation(.easeOut(duration: 0.08), value: level)
+        .onAppear { if active { startSpin() } }
+        .onChange(of: active) { _, isActive in spin = false; if isActive { startSpin() } }
     }
+    private func startSpin() { withAnimation(.linear(duration: 3).repeatForever(autoreverses: false)) { spin = true } }
 }
 
 struct ContentView: View {
     @StateObject private var store = MusaStore(); @StateObject private var voice = VoiceEngine()
     @StateObject private var launchAtLogin = LaunchAtLogin()
+    @StateObject private var settings = MusaSettings()
+    @StateObject private var menuBar = MenuBarController()
     var selectedIndex: Int? { store.items.firstIndex { $0.id == store.selectedID } }
-    private let sections = ["Transcripts", "Vocabulary", "Contexts", "Notes", "Prompts"]
+    private let sections = ["Transcripts", "Vocabulary", "Contexts", "Notes", "Prompts", "Settings"]
     var body: some View {
         ZStack {
             LinearGradient(colors: [Color(red: 0.04, green: 0.035, blue: 0.08), Color(red: 0.015, green: 0.015, blue: 0.03)], startPoint: .topLeading, endPoint: .bottomTrailing).ignoresSafeArea()
@@ -536,7 +547,13 @@ struct ContentView: View {
                 detail
             }
         }
-        .onAppear { voice.start(store: store) }
+        .onAppear {
+            voice.start(store: store, settings: settings)
+            menuBar.install(voice: voice)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .musaOpenSettings)) { _ in
+            store.section = "Settings"; store.selectedID = nil
+        }
         .alert("MUSA", isPresented: Binding(get: { voice.error != nil }, set: { if !$0 { voice.error = nil } })) { Button("OK") {} } message: { Text(voice.error ?? "") }
     }
     private var sidebar: some View {
@@ -569,7 +586,6 @@ struct ContentView: View {
                 HStack { Image(systemName: "lock.fill").foregroundStyle(.purple); Text("Private by design").font(.caption.weight(.medium)) }
                 Text("Whisper + Llama run locally on this Mac.").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }.padding(12).background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 14)).overlay(RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(0.08)))
-            Toggle("Launch at login", isOn: Binding(get: { launchAtLogin.enabled }, set: { launchAtLogin.set($0) })).toggleStyle(.switch).font(.caption).padding(.top, 8)
         }.padding(16).navigationSplitViewColumnWidth(min: 205, ideal: 235)
     }
     private var library: some View {
@@ -577,9 +593,13 @@ struct ContentView: View {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) { Text(store.section).font(.system(size: 26, weight: .bold, design: .rounded)); Text(sectionSubtitle).font(.caption).foregroundStyle(.secondary) }
                 Spacer()
-                Button { store.add(kind: store.kind(for: store.section)) } label: { Label("New", systemImage: "plus").font(.system(size: 13, weight: .semibold)).padding(.horizontal, 13).padding(.vertical, 9).background(.purple.gradient, in: Capsule()) }.buttonStyle(.plain)
+                if store.section != "Settings" {
+                    Button { store.add(kind: store.kind(for: store.section)) } label: { Label("New", systemImage: "plus").font(.system(size: 13, weight: .semibold)).padding(.horizontal, 13).padding(.vertical, 9).background(.purple.gradient, in: Capsule()) }.buttonStyle(.plain)
+                }
             }
-            if store.filtered.isEmpty {
+            if store.section == "Settings" {
+                VStack(spacing: 12) { Image(systemName: "gearshape.fill").font(.system(size: 30)).foregroundStyle(.purple); Text("Trigger, activation, and sound preferences are on the right.").multilineTextAlignment(.center).font(.caption).foregroundStyle(.secondary) }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if store.filtered.isEmpty {
                 VStack(spacing: 12) { Image(systemName: icon(store.section)).font(.system(size: 30)).foregroundStyle(.purple); Text("Nothing here yet").font(.headline); Text(emptyHint).multilineTextAlignment(.center).font(.caption).foregroundStyle(.secondary) }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(store.filtered, selection: $store.selectedID) { item in
@@ -604,6 +624,9 @@ struct ContentView: View {
                 Divider().overlay(.white.opacity(0.12))
                 TextEditor(text: $store.items[i].body).font(.system(size: 16)).scrollContentBackground(.hidden).padding(4)
             }.padding(30).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24)).padding(18)
+        } else if store.section == "Settings" {
+            SettingsPanel(settings: settings, launchAtLogin: launchAtLogin)
+                .padding(30).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24)).padding(18)
         } else {
             dashboard
         }
@@ -618,7 +641,7 @@ struct ContentView: View {
                 Text("MUSA keeps the words yours.").foregroundStyle(.secondary).padding(.top, 5)
                 Button { voice.toggle() } label: { Orb(active: voice.listening, level: voice.level).scaleEffect(1.13).padding(.vertical, 24) }.buttonStyle(.plain).padding(.top, 12)
                 Text(voice.state).font(.system(size: 15, weight: .semibold)).padding(.top, 5)
-                Text("Hold Fn or mouse side button  •  Double-tap Fn for hands-free").font(.caption).foregroundStyle(.tertiary).padding(.top, 6)
+                Text(triggerHint).font(.caption).foregroundStyle(.tertiary).padding(.top, 6)
                 HStack(spacing: 8) { capability(voice.mode.icon, "\(voice.mode.rawValue) Mode"); capability("waveform", "Local Whisper"); capability("lock.fill", "Private") }.padding(.top, 27)
             }.padding(26).frame(maxWidth: 530).background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 28)).overlay(RoundedRectangle(cornerRadius: 28).stroke(LinearGradient(colors: [.white.opacity(0.18), .purple.opacity(0.16), .clear], startPoint: .topLeading, endPoint: .bottomTrailing)))
             Spacer(minLength: 26)
@@ -626,11 +649,23 @@ struct ContentView: View {
     }
     private func capability(_ icon: String, _ name: String) -> some View { Label(name, systemImage: icon).font(.caption.weight(.medium)).foregroundStyle(.secondary).padding(.horizontal, 11).padding(.vertical, 7).background(.white.opacity(0.06), in: Capsule()) }
     private func copy(_ text: String) { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType: .string); NSSound(named: NSSound.Name("Tink"))?.play() }
-    private var sectionSubtitle: String { ["Transcripts":"Every thought, saved locally.", "Vocabulary":"Names, slang, and spellings MUSA should keep.", "Contexts":"Background that improves understanding.", "Notes":"Your private scratch space.", "Prompts":"Reusable instructions for your voice."][store.section] ?? "" }
+    private var sectionSubtitle: String { ["Transcripts":"Every thought, saved locally.", "Vocabulary":"Names, slang, and spellings MUSA should keep.", "Contexts":"Background that improves understanding.", "Notes":"Your private scratch space.", "Prompts":"Reusable instructions for your voice.", "Settings":"Configure MUSA to your liking."][store.section] ?? "" }
     private var emptyHint: String { store.section == "Vocabulary" ? "Add names, companies, slang, or pronunciations to improve recognition." : "Create your first item to get started." }
-    func icon(_ s: String) -> String { ["Transcripts":"waveform", "Vocabulary":"character.book.closed", "Notes":"note.text", "Prompts":"text.bubble", "Contexts":"folder"][s] ?? "circle" }
+    private var triggerHint: String {
+        "Hold \(settings.trigger.displayName)" + (settings.handsFreeLockEnabled ? "  •  Double-tap \(settings.trigger.displayName) for hands-free" : "")
+    }
+    func icon(_ s: String) -> String { ["Transcripts":"waveform", "Vocabulary":"character.book.closed", "Notes":"note.text", "Prompts":"text.bubble", "Contexts":"folder", "Settings":"gearshape.fill"][s] ?? "circle" }
 }
 
 @main struct MusaApp: App {
-    var body: some Scene { WindowGroup { ContentView().frame(minWidth: 900, minHeight: 620).preferredColorScheme(.dark) }.windowStyle(.hiddenTitleBar) }
+    var body: some Scene {
+        WindowGroup { ContentView().frame(minWidth: 900, minHeight: 620).preferredColorScheme(.dark) }
+            .windowStyle(.hiddenTitleBar)
+            .commands {
+                CommandGroup(replacing: .appSettings) {
+                    Button("Settings…") { NotificationCenter.default.post(name: .musaOpenSettings, object: nil) }
+                        .keyboardShortcut(",", modifiers: .command)
+                }
+            }
+    }
 }
